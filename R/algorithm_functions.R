@@ -108,7 +108,7 @@ panda <- function(motif,expr=NULL,ppi=NULL,alpha=0.1,hamming=0.001,
   if(progress)
         print('Initializing and validating')
 
-    if(class(expr)=="ExpressionSet")
+    if(inherits(expr, "ExpressionSet"))
         expr <- assayData(expr)[["exprs"]]
 
     if (is.null(expr)){
@@ -140,11 +140,12 @@ panda <- function(motif,expr=NULL,ppi=NULL,alpha=0.1,hamming=0.001,
           tf.names  =unique(union(unique(ppi[,1]),unique(motif[,1])))
           num.TFs    <- length(tf.names)
           num.genes  <- length(gene.names)
-          # gene expression matrix
-          expr1=as.data.frame(matrix(0,num.genes,ncol(expr)))
+          # gene expression matrix (use matrix, not data.frame, to save memory)
+          expr1=matrix(0,num.genes,ncol(expr))
           rownames(expr1)=gene.names
-          expr1[which(gene.names%in%rownames(expr)),]=expr[]
+          expr1[which(gene.names%in%rownames(expr)),]=as.matrix(expr)
           expr=expr1
+          rm(expr1)
           #PPI matrix
           tfCoopNetwork <- matrix(0,num.TFs,num.TFs)
           colnames(tfCoopNetwork)=tf.names
@@ -168,12 +169,13 @@ panda <- function(motif,expr=NULL,ppi=NULL,alpha=0.1,hamming=0.001,
           tf.names  =unique(intersect(unique(ppi[,1]),unique(motif[,1])))
           num.TFs    <- length(tf.names)
           num.genes  <- length(gene.names)
-          # gene expression matrix
-          expr1=as.data.frame(matrix(0,num.genes,ncol(expr)))
+          # gene expression matrix (use matrix, not data.frame, to save memory)
+          expr1=matrix(0,num.genes,ncol(expr))
           rownames(expr1)=gene.names
           interGeneNames=gene.names[which(gene.names%in%rownames(expr))]
-          expr1[interGeneNames,]=expr[interGeneNames,]
+          expr1[interGeneNames,]=as.matrix(expr[interGeneNames,])
           expr=expr1
+          rm(expr1)
           #PPI matrix
           tfCoopNetwork <- matrix(0,num.TFs,num.TFs)
           colnames(tfCoopNetwork)=tf.names
@@ -236,9 +238,12 @@ panda <- function(motif,expr=NULL,ppi=NULL,alpha=0.1,hamming=0.001,
         if(scale.by.present){
             num.positive=(expr>0)%*%t((expr>0))
             geneCoreg <- cor(t(expr), method=cor.method, use="pairwise.complete.obs")*(num.positive/num.conditions)
+            rm(num.positive)
         } else {
             geneCoreg <- cor(t(expr), method=cor.method, use="pairwise.complete.obs")
         }
+        # Free expression matrix - no longer needed after correlation is computed
+        rm(expr)
         if(progress)
             print('Verified sufficient samples')
     }
@@ -304,30 +309,41 @@ panda <- function(motif,expr=NULL,ppi=NULL,alpha=0.1,hamming=0.001,
     hamming_cur=1
     if(progress)
         print("Using tanimoto similarity")
+    # Pre-allocate RA matrix to reuse across iterations
+    RA = matrix(0, num.TFs, num.genes)
+    # Cache transpose to avoid repeated allocation
+    tRegNet = t(regulatoryNetwork)
     while(hamming_cur>hamming){
         if ((!is.na(iter))&&step>=iter){
             print(paste("Reached maximum iterations, iter =",iter),sep="")
             break
         }
-        Responsibility=tanimoto(tfCoopNetwork, regulatoryNetwork)
-        Availability=tanimoto(regulatoryNetwork, geneCoreg)
-        RA = 0.5*(Responsibility+Availability)
+        # Compute RA = 0.5*(Responsibility + Availability) reusing RA matrix
+        RA[] = tanimoto(tfCoopNetwork, regulatoryNetwork)
+        RA = RA + tanimoto(regulatoryNetwork, geneCoreg)
+        RA = 0.5 * RA
 
         hamming_cur=sum(abs(regulatoryNetwork-RA))/(num.TFs*num.genes)
         regulatoryNetwork=minusAlpha*regulatoryNetwork + alpha*RA
 
-        ppi=tanimoto(regulatoryNetwork, t(regulatoryNetwork))
-        ppi=update.diagonal(ppi, num.TFs, alpha, step)
-        tfCoopNetwork=minusAlpha*tfCoopNetwork + alpha*ppi
+        # Update tfCoopNetwork - reuse RA-sized temp via tRegNet cache
+        tRegNet[] = t(regulatoryNetwork)
+        RA_tf = tanimoto(regulatoryNetwork, tRegNet)
+        RA_tf = update.diagonal(RA_tf, num.TFs, alpha, step)
+        tfCoopNetwork=minusAlpha*tfCoopNetwork + alpha*RA_tf
+        rm(RA_tf)
 
-        CoReg2=tanimoto(t(regulatoryNetwork), regulatoryNetwork)
+        # Update geneCoreg
+        CoReg2=tanimoto(tRegNet, regulatoryNetwork)
         CoReg2=update.diagonal(CoReg2, num.genes, alpha, step)
         geneCoreg=minusAlpha*geneCoreg + alpha*CoReg2
+        rm(CoReg2)
 
         if(progress)
             message("Iteration", step,": hamming distance =", round(hamming_cur,5))
         step=step+1
     }
+    rm(RA, tRegNet)  # free loop temporaries
 
     toc=proc.time()[3] - tic
     if(progress)
@@ -375,44 +391,38 @@ normalizeNetwork<-function(X){
 
     nr = nrow(X)
     nc = ncol(X)
-    dm = c(nr,nc)
+    inv_sqrt2 = 1/sqrt(2)
 
-    # overall values
+    # overall values (scalars, negligible memory)
     mu0=mean(X)
     std0=sd(X)*sqrt((nr*nc-1)/(nr*nc))
 
-    # operations on rows
-    mu1=rowMeans(X) # operations on rows
+    # Row-wise z-scores: use sweep to avoid expanding vectors to full matrices
+    mu1=rowMeans(X)
     std1=rowSds(X)*sqrt((nc-1)/nc)
-    
-    mu1=rep(mu1, nc)
-    dim(mu1) = dm
-    std1=rep(std1,nc)
-    dim(std1)= dm
+    Z1 = sweep(sweep(X, 1, mu1, "-"), 1, std1, "/")
 
-    Z1=(X-mu1)/std1
-
-    # operations on columns
-    mu2=colMeans(X) # operations on columns
+    # Column-wise z-scores: use sweep to avoid expanding vectors to full matrices
+    mu2=colMeans(X)
     std2=colSds(X)*sqrt((nr-1)/nr)
-    
-    mu2 = rep(mu2, each=nr)
-    dim(mu2) = dm
-    std2= rep(std2, each=nr)
-    dim(std2) = dm
+    Z2 = sweep(sweep(X, 2, mu2, "-"), 2, std2, "/")
 
-    Z2=(X-mu2)/std2
+    # Find NA locations before combining
+    f1=is.na(Z1); f2=is.na(Z2)
+    hasNA = any(f1) || any(f2)
 
-    # combine and return
-    normMat=Z1/sqrt(2)+Z2/sqrt(2)
+    # combine Z1 and Z2 into result (reuse Z1 to hold normMat)
+    normMat = Z1 * inv_sqrt2 + Z2 * inv_sqrt2
 
     # checks and defaults for missing data
-    Z0=(X-mu0)/std0;
-    f1=is.na(Z1); f2=is.na(Z2);
-    normMat[f1]=Z2[f1]/sqrt(2)+Z0[f1]/sqrt(2);
-    normMat[f2]=Z1[f2]/sqrt(2)+Z0[f2]/sqrt(2);
-    normMat[f1 & f2]=2*Z0[f1 & f2]/sqrt(2);
-    
+    if (hasNA) {
+      Z0 = (X - mu0) / std0
+      normMat[f1] = Z2[f1] * inv_sqrt2 + Z0[f1] * inv_sqrt2
+      normMat[f2] = Z1[f2] * inv_sqrt2 + Z0[f2] * inv_sqrt2
+      f12 = f1 & f2
+      normMat[f12] = 2 * Z0[f12] * inv_sqrt2
+    }
+
     normMat
 }
 
@@ -420,22 +430,15 @@ tanimoto<-function(X,Y){
 
     nc = ncol(Y)
     nr = nrow(X)
-    dm = c(nr,nc)
 
     Amat=(X %*% Y)
-    Bmat=colSums(Y*Y)
-    
-    Bmat = rep(Bmat,each=nr)
-    dim(Bmat) = dm
-    #Bmat=matrix(rep(Bmat, each=nr), dm)
-
-    Cmat=rowSums(X*X)
-    Cmat=rep(Cmat,nc)
-    dim(Cmat) = dm
-    #Cmat=matrix(rep(Cmat, nc), dm)
-
-    den = (Bmat+Cmat-abs(Amat))
-    Amat=Amat/sqrt(den)
+    # Compute denominator in-place without expanding Bmat/Cmat to full matrices
+    # den[i,j] = colSumsYY[j] + rowSumsXX[i] - abs(Amat[i,j])
+    # Use sweep to add vectors without creating full nr x nc temporaries
+    Bvec=colSums(Y*Y)  # length nc vector
+    Cvec=rowSums(X*X)  # length nr vector
+    # Build denominator: sweep adds Cvec row-wise, then Bvec col-wise, subtract abs(Amat)
+    Amat = Amat / sqrt(sweep(sweep(-abs(Amat), 1, Cvec, "+"), 2, Bvec, "+"))
 
     return(Amat)
 }
